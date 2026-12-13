@@ -1,0 +1,188 @@
+name: Build HOST B35 runtime (compile only)
+"on":
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RUSTFLAGS: '-Ctarget-feature=+crt-static'
+      CFG_RELEASE_CHANNEL: stable
+    steps:
+      - name: Fetch public Ruffle v0.8.0 source
+        uses: actions/checkout@v7
+        with:
+          repository: ruffle-rs/ruffle
+          ref: v0.8.0
+          path: ruffle
+          persist-credentials: false
+      - name: Apply candidate source changes
+        run: |
+          @'
+          #!/usr/bin/env python3
+          """Apply the HOST B.3.5 experimental Windows/no-GUI resize patch to Ruffle v0.8.0.
+          No network, no changes to HOST installation. Exact anchors fail closed on mismatch.
+          Run only against a clean Ruffle source checkout, not the installed game directory.
+          """
+          import argparse
+          from pathlib import Path
+
+          MARKER = 'HOST B35 resize coalescer active'
+
+          # Deliberately retain the existing resize handler as the commit path; intercept
+          # only the Windows no-GUI path and deliver the final event after the quiet period.
+          APP_CHANGES = [
+              ('    minimized: bool,', '    pending_resize: Option<(PhysicalSize<u32>, Instant)>,\n    minimized: bool,'),
+              ('    pub fn window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {', '''    pub fn window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
+                  if cfg!(target_os = "windows") && self.no_gui {
+                      if let WindowEvent::Resized(size) = &event {
+                          if size.width == 0 || size.height == 0 {
+                              self.pending_resize = None;
+                              self.minimized = true;
+                          } else {
+                              // Let the compositor finish its resize burst before changing GPU surfaces.
+                              self.pending_resize = Some((*size, Instant::now() + std::time::Duration::from_millis(150)));
+                          }
+                          return;
+                      }
+                  }
+                  self.dispatch_window_event(event_loop, event);
+              }
+
+              fn flush_pending_resize(&mut self, event_loop: &ActiveEventLoop) {
+                  let Some((queued, deadline)) = self.pending_resize else { return; };
+                  if Instant::now() < deadline { return; }
+                  // A newer native size can exist before winit delivers its event.
+                  let actual = self.gui.window().inner_size();
+                  if actual.width == 0 || actual.height == 0 {
+                      self.pending_resize = None;
+                      self.minimized = true;
+                      return;
+                  }
+                  if actual != queued {
+                      self.pending_resize = Some((actual, Instant::now() + std::time::Duration::from_millis(150)));
+                      return;
+                  }
+                  self.pending_resize = None;
+                  tracing::debug!(width = actual.width, height = actual.height, "HOST B35 committing settled resize");
+                  self.dispatch_window_event(event_loop, WindowEvent::Resized(actual));
+              }
+
+              fn dispatch_window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {'''),
+              ('if !self.minimized && !self.occluded {\n                self.gui.render(self.player.get());', 'if !self.minimized && !self.occluded && self.pending_resize.is_none() {\n                self.gui.render(self.player.get());'),
+              ('let should_resize = !self.gui.window().is_maximized();', '''let should_resize = !self.gui.window().is_maximized()
+                      && !(cfg!(target_os = "windows") && self.no_gui && self.start_fullscreen);'''),
+              ('        self.gui.window().set_fullscreen(if self.start_fullscreen {', '''        if !(cfg!(target_os = "windows") && self.no_gui && self.start_fullscreen
+                      && self.gui.window().fullscreen().is_some()) {
+                  self.gui.window().set_fullscreen(if self.start_fullscreen {'''),
+              ('        self.gui.window().set_visible(true);\n        let viewport_scale_factor', '''        }
+                  self.gui.window().set_visible(true);
+                  let viewport_scale_factor'''),
+              ('fn about_to_wait(&mut self, gilrs: Option<&mut Gilrs>) {', '''fn about_to_wait(&mut self, event_loop: &ActiveEventLoop, gilrs: Option<&mut Gilrs>) {
+                  self.flush_pending_resize(event_loop);'''),
+              ('    fn render_movie_if_needed(&self) {', '''    fn render_movie_if_needed(&self) {
+                  // Keep SWF ticks and networking alive, but do not submit movie frames
+                  // while the display surface still has the old size.
+                  if self.pending_resize.is_some() { return; }'''),
+              ('                .with_min_inner_size(min_window_size);', '''                .with_min_inner_size(min_window_size);
+                      if cfg!(target_os = "windows") && no_gui {
+                          tracing::info!("HOST B35 resize coalescer active");
+                          if start_fullscreen {
+                              // Create the first surface for the final borderless window,
+                              // instead of showing a small window and then expanding it.
+                              window_attributes = window_attributes.with_fullscreen(Some(Fullscreen::Borderless(None)));
+                          }
+                      }'''),
+              ('                minimized: false,', '                pending_resize: None,\n                minimized: false,'),
+              ('main_window.about_to_wait(self.gilrs.as_mut());', 'main_window.about_to_wait(event_loop, self.gilrs.as_mut());'),
+              ('if let Some(next_frame_time) = main_window.next_frame_time {', '''let resize_deadline = main_window.pending_resize.map(|(_, deadline)| deadline);
+                      let next_wakeup = match (main_window.next_frame_time, resize_deadline) {
+                          (Some(frame), Some(resize)) => Some(frame.min(resize)),
+                          (frame, resize) => frame.or(resize),
+                      };
+                      if let Some(next_frame_time) = next_wakeup {'''),
+          ]
+          GUI_CHANGES = [
+              ('    pub fn render(&mut self, mut player: Option<MutexGuard<Player>>) {', '''    pub fn render(&mut self, mut player: Option<MutexGuard<Player>>) {
+                  // A native resize can race the queued WindowEvent. Never acquire a
+                  // swapchain texture at a known stale size on the HOST Windows path.
+                  if cfg!(target_os = "windows") && self.no_gui
+                      && self.window.inner_size() != self.size {
+                      return;
+                  }'''),
+          ]
+
+          def transform(text, changes):
+              for old, new in changes:
+                  if text.count(old) != 1:
+                      raise ValueError('Expected exactly one upstream anchor: ' + old[:120])
+                  text = text.replace(old, new, 1)
+              return text
+
+          def apply(root):
+              files = [(root / 'desktop/src/app.rs', APP_CHANGES),
+                       (root / 'desktop/src/gui/controller.rs', GUI_CHANGES)]
+              changed = []
+              for path, changes in files:
+                  original = path.read_text(encoding='utf-8')
+                  if MARKER in original:
+                      raise ValueError('Already patched: ' + str(path))
+                  changed.append((path, original, transform(original, changes)))
+              # Check both files before writing either. Use a clean checkout and git diff.
+              written = []
+              try:
+                  for path, original, patched in changed:
+                      written.append((path, original))
+                      path.write_text(patched, encoding='utf-8')
+              except Exception:
+                  for path, original in written:
+                      path.write_text(original, encoding='utf-8')
+                  raise
+
+          if __name__ == '__main__':
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument('ruffle_checkout', type=Path)
+              args = parser.parse_args()
+              apply(args.ruffle_checkout)
+              print('Candidate source changes applied. Compile and validate on Windows before use.')
+          '@ | Set-Content -Encoding utf8 apply_runtime_patch.py
+          python apply_runtime_patch.py ruffle
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C ruffle diff --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C ruffle diff --stat
+          git -C ruffle diff
+      - name: Compile patched Windows runtime
+        working-directory: ruffle
+        run: |
+          rustup update stable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup target add --toolchain stable x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          java -version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable build --locked --package ruffle_desktop --profile dist --features jpegxr --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Collect development artifact (do not run)
+        run: |
+          New-Item -ItemType Directory -Path candidate -Force | Out-Null
+          Copy-Item ruffle/target/x86_64-pc-windows-msvc/dist/ruffle_desktop.exe candidate/ruffle.exe
+          Copy-Item ruffle/LICENSE.md candidate/LICENSE.md
+          Copy-Item apply_runtime_patch.py candidate/apply_runtime_patch.py
+          git -C ruffle rev-parse HEAD | Set-Content candidate/UPSTREAM_COMMIT.txt
+          git -C ruffle diff | Set-Content candidate/SOURCE_CHANGES.diff
+          python -c "from pathlib import Path; assert b'HOST B35 resize coalescer active' in Path('candidate/ruffle.exe').read_bytes(), 'Missing runtime marker'"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-FileHash candidate/ruffle.exe -Algorithm SHA256 | Format-List | Out-String | Set-Content candidate/SHA256.txt
+          'DEVELOPMENT ONLY. Compilation is not runtime validation. Do not install or run on the affected laptop.' | Set-Content candidate/READ_ME.txt
+      - name: Upload compiled development runtime
+        uses: actions/upload-artifact@v7
+        with:
+          name: HOST-B35-Ruffle-DEVELOPMENT-ONLY
+          path: candidate/
+          if-no-files-found: error
