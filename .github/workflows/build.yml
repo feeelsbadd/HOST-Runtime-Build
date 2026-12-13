@@ -30,6 +30,7 @@ jobs:
           Run only against a clean Ruffle source checkout, not the installed game directory.
           """
           import argparse
+          import re
           from pathlib import Path
 
           MARKER = 'HOST B35 resize coalescer active'
@@ -77,12 +78,6 @@ jobs:
               ('if !self.minimized && !self.occluded {\n                self.gui.render(self.player.get());', 'if !self.minimized && !self.occluded && self.pending_resize.is_none() {\n                self.gui.render(self.player.get());'),
               ('let should_resize = !self.gui.window().is_maximized();', '''let should_resize = !self.gui.window().is_maximized()
                       && !(cfg!(target_os = "windows") && self.no_gui && self.start_fullscreen);'''),
-              ('        self.gui.window().set_fullscreen(if self.start_fullscreen {', '''        if !(cfg!(target_os = "windows") && self.no_gui && self.start_fullscreen
-                      && self.gui.window().fullscreen().is_some()) {
-                  self.gui.window().set_fullscreen(if self.start_fullscreen {'''),
-              ('        self.gui.window().set_visible(true);\n        let viewport_scale_factor', '''        }
-                  self.gui.window().set_visible(true);
-                  let viewport_scale_factor'''),
               ('fn about_to_wait(&mut self, gilrs: Option<&mut Gilrs>) {', '''fn about_to_wait(&mut self, event_loop: &ActiveEventLoop, gilrs: Option<&mut Gilrs>) {
                   self.flush_pending_resize(event_loop);'''),
               ('    fn render_movie_if_needed(&self) {', '''    fn render_movie_if_needed(&self) {
@@ -124,6 +119,24 @@ jobs:
                   text = text.replace(old, new, 1)
               return text
 
+          def patch_fullscreen_call(text):
+              # Match the complete call, not the unrelated line following it.
+              pattern = re.compile(
+                  r'(?m)^([ \t]*)self\.gui\.window\(\)\.set_fullscreen\(if self\.start_fullscreen\s*\{'
+                  r'\s*Some\(Fullscreen::Borderless\(None\)\)\s*\}\s*else\s*\{\s*None\s*\}\s*\);'
+              )
+              def wrap(match):
+                  indent = match.group(1)
+                  call = match.group(0)
+                  return (indent + 'if !(cfg!(target_os = "windows") && self.no_gui && self.start_fullscreen\n'
+                          + indent + '    && self.gui.window().fullscreen().is_some()) {\n'
+                          + '\n'.join('    ' + line for line in call.splitlines())
+                          + '\n' + indent + '}')
+              patched, count = pattern.subn(wrap, text)
+              if count != 1:
+                  raise ValueError(f'Expected exactly one fullscreen call; found {count}')
+              return patched
+
           def apply(root):
               files = [(root / 'desktop/src/app.rs', APP_CHANGES),
                        (root / 'desktop/src/gui/controller.rs', GUI_CHANGES)]
@@ -132,7 +145,14 @@ jobs:
                   original = path.read_text(encoding='utf-8')
                   if MARKER in original:
                       raise ValueError('Already patched: ' + str(path))
-                  changed.append((path, original, transform(original, changes)))
+                  try:
+                      patched = transform(original, changes)
+                      if path.name == "app.rs":
+                          patched = patch_fullscreen_call(patched)
+                  except ValueError as exc:
+                      print(f"Patch mismatch in {path}: {exc}", flush=True)
+                      raise
+                  changed.append((path, original, patched))
               # Check both files before writing either. Use a clean checkout and git diff.
               written = []
               try:
@@ -151,12 +171,22 @@ jobs:
               apply(args.ruffle_checkout)
               print('Candidate source changes applied. Compile and validate on Windows before use.')
           '@ | Set-Content -Encoding utf8 apply_runtime_patch.py
+          git -C ruffle rev-parse HEAD
           python apply_runtime_patch.py ruffle
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git -C ruffle diff --check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git -C ruffle diff --stat
           git -C ruffle diff
+      - name: Upload upstream source on patch failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: B35-upstream-patch-diagnostics
+          path: |
+            ruffle/desktop/src/app.rs
+            ruffle/desktop/src/gui/controller.rs
+          if-no-files-found: warn
       - name: Compile patched Windows runtime
         working-directory: ruffle
         run: |
